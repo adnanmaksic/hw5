@@ -1,0 +1,130 @@
+CS 452 HW5: Driversity -- a Scanner character driver
+
+BUILD AND RUN (on the VM)
+
+    make            builds Scanner.ko
+    make install    insmods it and creates /dev/Scanner
+    make unit       ./TestScan: the test suite against scan.c, in user space
+    make test       ./TestScanner: the test suite against /dev/Scanner, plus
+                    driver-only tests (needs make install first)
+    make try        ./TryScanner </etc/passwd, compared with tr(1)
+    make valgrind   ./TestScan under valgrind
+    make uninstall  rmmods it and removes /dev/Scanner
+    make transcript runs all of the above, saved in transcript.txt
+    make clean
+
+make unit and make valgrind don't need the driver, so they also work on
+onyx. The kernel build is described in Kbuild, which the kernel's build
+system reads instead of Makefile.
+
+FILES
+
+    Driver.c       the driver: init/exit, open, release, read, write, ioctl
+    scan.[hc]      the scanning algorithm (no kernel or libc calls)
+    Kbuild         builds Scanner.ko from Driver.o and scan.o
+    Makefile
+    Suite.[hc]     the test suite, independent of where the scanner lives
+    TestScan.c     runs the suite against scan.c, in user space
+    TestScanner.c  runs the suite against /dev/Scanner, plus driver-only tests
+    TryScanner.c   the example program (provided, unchanged)
+    getmaj         finds the driver's major number (provided, unchanged)
+
+INTERFACE
+
+    fd=open("/dev/Scanner",O_RDWR)   a new scanner, with default separators
+    ioctl(fd,0,0)                    the next write() sets the separators
+    write(fd,buf,n)                  the n bytes are the separators (after
+                                     the ioctl), otherwise the data to scan
+    n=read(fd,buf,max)               scan the next token, or part of it
+    close(fd)                        free the scanner
+
+read returns n > 0 for the next n (<= max) bytes of the current token. If the
+token is longer than max, another read gets more of it. It returns 0 at the
+end of a token, and -1 at the end of the data. The driver returns -ENODATA,
+so errno is ENODATA. Later reads keep returning -1 until new data is written.
+
+A token is a run of one or more non-separators, as long as possible, so
+adjacent separators (or separators at the start or end) never make an empty
+token, like strtok. With separator ":", the data "::a:::b:" gives "a" and
+"b".
+
+DESIGN
+
+Instances. Each open kmallocs a File with its own Scan, data copy, "next
+write sets the separators" flag, and mutex. So a process can have many
+scanners open, with different separators and data. The mutex is for an open
+file shared after fork, dup, or between threads. The only global state is
+the default separator set (space, tab, newline, colon), which init builds
+and nothing changes after that. Each new scanner starts with a copy of it.
+
+Separators. They are kept as a 256-bit bitmap, one bit per byte value, so
+NUL is just another byte. Nothing is NUL-terminated anywhere: every length
+comes from a write or read count. Separators written as ":\0" (2 bytes)
+include NUL; ":" (1 byte) doesn't. Writing 0 bytes after the ioctl gives an
+empty set, so all the data is one token. Calling the ioctl more than once
+before the write counts as once. New separators apply to whatever data is
+left to scan.
+
+Data. Each write (without a pending ioctl) replaces the data and restarts
+the scan; writes aren't cumulative. The driver copies the data in with
+kvmalloc, so big writes work even when kmalloc can't find a large enough
+block. Writes over 16 MiB fail with EFBIG.
+
+read. scan_next skips separators when it's between tokens. Inside a token it
+takes up to max non-separators; if it gets none, it returns end of token.
+At the end of the data it returns end of data. If copy_to_user fails,
+scan_unread puts the bytes back, so nothing is lost. A read of 0 bytes
+returns 0 and changes nothing (the kernel answers it before calling the
+driver anyway). The scanner isn't seekable, so lseek fails with ESPIPE.
+
+Memory. The old data is freed when new data arrives, and the last data and
+the File are freed in release. Separator writes are copied in, turned into
+the bitmap, and freed right away. Every error path frees what it allocated.
+exit has nothing to free.
+
+Errors. Each one returns an errno and printks a "Scanner: ..." line (see
+log or dmesg): ENOTTY for an ioctl other than 0, EFAULT for a bad user
+buffer (a failed write leaves the old data and position alone), EFBIG for a
+write over 16 MiB, ENOMEM, and ERESTARTSYS if a signal arrives while waiting
+for the mutex.
+
+scan.c uses no kernel or libc calls, so the same file is compiled into
+Scanner.ko and into TestScan, where it can be debugged with gdb.
+
+TESTING
+
+Suite.c gets to a scanner through a table of functions (create, setseps,
+setdata, next, destroy), so the same tests run against scan.c (TestScan) and
+against /dev/Scanner (TestScanner). Every scan is checked against the whole
+read protocol, not just the tokens: each n is <= max, each token is one or
+more n > 0 followed by exactly one 0, a 0 never comes without a token
+before it, and the end is -1, which repeats. Each test with fixed data runs
+with reads of 1, 2, 3, and 100 bytes, so tokens get split at every point.
+
+The suite covers the default separators, a passwd line with ":", sets of
+several separators, adjacent separators and separators at both ends, data
+of only separators, empty data, empty separators, NUL as a separator and
+as data, separator sets with and without a trailing NUL, bytes 0x80-0xff,
+5000-byte tokens read with sizes around the token size, reads of 0 bytes,
+writes that replace data mid-token and after end of data, changing
+separators, and several scanners used at once. There is also a randomized
+test: 5000 random separator sets, data (with NUL and 0xff), and read sizes,
+compared with a simple reference tokenizer.
+
+TestScanner adds tests that only make sense for the driver: ENOTTY,
+ENODATA, ESPIPE, the ioctl applying to exactly one write, new opens keeping
+the default separators, separators changed mid-scan, EFAULT on read and
+write with nothing lost, 4 MiB of data, the 16 MiB limit, 4 processes
+scanning at once, 4 threads sharing one scanner (no separator bytes may
+leak out and no bytes may be lost or read twice), and 20,000
+open/write/read/close cycles, checking that the kernel's unreclaimable slab
+memory doesn't grow. On a kernel with kmemleak, a stronger leak check is:
+
+    make test
+    echo scan | sudo tee /sys/kernel/debug/kmemleak
+    sudo cat /sys/kernel/debug/kmemleak
+
+To check that the suite actually catches bugs, I broke scan.c six different
+ways (off-by-one piece length, lost end of token, wrong scan start, wrong
+end-of-data test, bad separator bits, token flag never set). TestScan
+failed every time.
