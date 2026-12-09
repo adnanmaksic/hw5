@@ -28,6 +28,7 @@ FILES
     TestScanner.c  runs the suite against /dev/Scanner, plus driver-only tests
     TryScanner.c   the example program (provided, unchanged)
     getmaj         finds the driver's major number (provided, unchanged)
+    hw.pdf         the assignment
 
 INTERFACE
 
